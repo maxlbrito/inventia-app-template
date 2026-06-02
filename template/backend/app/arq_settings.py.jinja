@@ -1,0 +1,25 @@
+"""arq WorkerSettings — registra jobs e crons do {{ app_name }}.
+
+CRÍTICO: todo import de função de worker aqui é eager. Se qualquer import
+falhar, o worker entra em crashloop e nenhum job processa.
+Verificar `docker logs {{ app_slug }}-worker-1` se trabalhos não progridem.
+"""
+
+from arq.connections import RedisSettings
+
+from app.config import settings
+
+# Registrar funções de worker aqui
+# from app.workers.outbox import process_outbox
+
+REDIS_SETTINGS = RedisSettings.from_dsn(settings.REDIS_URL)
+
+
+class WorkerSettings:
+    redis_settings = REDIS_SETTINGS
+    functions = [
+        # process_outbox,
+    ]
+    cron_jobs = [
+        # cron(process_outbox, minute={0, 1, 2, 3, 4, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55}),
+    ]

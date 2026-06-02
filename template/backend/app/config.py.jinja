@@ -1,0 +1,41 @@
+from functools import lru_cache
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    # Hub connection
+    HUB_API_URL: str = "http://localhost:8000"
+
+    # App
+    APP_VERSION: str = "0.1.0"
+    ENV: str = "development"
+    CORS_ORIGINS: str = "http://localhost:{{ port_frontend }}"
+
+    # JWT (shared secret com o Hub)
+    JWT_SECRET: str = "dev-secret-change-me"
+    JWT_ALGORITHM: str = "HS256"
+    JWT_ISSUER: str = "inventia-hub"
+    JWT_AUDIENCE: str = "inventia-spokes"
+
+    {% if with_workers %}# Redis / arq
+    REDIS_URL: str = "redis://localhost:6379/{{ redis_db }}"{% endif %}
+
+    # Sentry
+    SENTRY_DSN: str = ""
+    SENTRY_TRACES_SAMPLE_RATE: float = 0.1
+    SENTRY_ENVIRONMENT: str = ""
+
+    @property
+    def cors_origins_list(self) -> list[str]:
+        return [o.strip() for o in self.CORS_ORIGINS.split(",") if o.strip()]
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
+
+
+settings = get_settings()

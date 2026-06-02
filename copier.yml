@@ -1,0 +1,61 @@
+# Gerador de Spoke (Inventia App Template)
+# Uso: copier copy gh:maxlbrito/inventia-app-template <destino>
+#
+# Gera um Spoke novo com estrutura hexagonal pragmática, invariantes de
+# autenticação (inventia-spoke-sdk), db_pool multi-account, workers arq e
+# (opcionalmente) frontend React.
+
+_min_copier_version: "9.0"
+_subdirectory: "template"
+_answers_file: ".copier-answers.yml"
+
+# ── Variáveis ─────────────────────────────────────────────────────────────────
+
+app_name:
+  type: str
+  help: "Nome de exibição do app (ex.: 'Escrituração Fiscal')"
+
+app_slug:
+  type: str
+  help: "Slug kebab-case do app (ex.: 'escrituracaofiscal')"
+  default: "{{ app_name | lower | replace(' ', '-') }}"
+
+app_description:
+  type: str
+  help: "Uma linha descrevendo o app"
+  default: "Spoke {{ app_name }} do ecossistema Inventia"
+
+port_backend:
+  type: int
+  help: "Porta do backend (ex.: 8010)"
+  default: 8010
+
+port_frontend:
+  type: int
+  help: "Porta do frontend (ex.: 5180)"
+  default: 5180
+
+with_frontend:
+  type: bool
+  help: "Incluir frontend React + Vite?"
+  default: true
+
+with_workers:
+  type: bool
+  help: "Incluir workers arq (Redis Queue)?"
+  default: true
+
+sentinel_table:
+  type: str
+  help: "Tabela sentinela p/ detectar DB virgin (ex.: 'companies', 'fiscal_document')"
+  default: "{{ app_slug | replace('-', '_') }}_records"
+
+redis_db:
+  type: int
+  help: "Número do DB Redis (0-15, sem conflitar com outros apps)"
+  default: 1
+
+sdk_version:
+  type: str
+  help: "Versão do inventia-spoke-sdk"
+  default: "v0.4.0"

@@ -1,0 +1,115 @@
+"""Pool de engines por account + provisionamento de schema.
+
+CRÍTICO: json_serializer obrigatório — colunas JSONB que recebem date/datetime/
+Decimal/UUID quebram sem ele com `TypeError: Object of type X is not JSON serializable`.
+"""
+
+from __future__ import annotations
+
+import json
+import uuid
+from collections.abc import AsyncGenerator
+from datetime import date, datetime
+from decimal import Decimal
+
+from alembic import command
+from alembic.config import Config as AlembicConfig
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
+
+_engines: dict[str, AsyncEngine] = {}
+_provisioned: set[str] = set()
+
+
+def _json_dumps(obj: object) -> str:
+    def default(o: object) -> object:
+        if isinstance(o, (datetime, date)):
+            return o.isoformat()
+        if isinstance(o, Decimal):
+            return float(o)
+        if isinstance(o, uuid.UUID):
+            return str(o)
+        raise TypeError(f"Object of type {type(o).__name__} is not JSON serializable")
+
+    return json.dumps(obj, default=default)
+
+
+def get_engine(account_id: str, db_url: str) -> AsyncEngine:
+    """Retorna o engine cacheado para o account. Cria se não existir."""
+    if account_id not in _engines:
+        _engines[account_id] = create_async_engine(
+            db_url,
+            echo=False,
+            pool_pre_ping=True,
+            json_serializer=_json_dumps,  # CRÍTICO — não remover
+        )
+    return _engines[account_id]
+
+
+async def ensure_schema(account_id: str, db_url: str) -> None:
+    """Provisiona o schema via Alembic na primeira request para o account."""
+    if account_id in _provisioned:
+        return
+
+    import asyncio
+    from pathlib import Path
+
+    alembic_cfg = AlembicConfig(str(Path(__file__).parent.parent / "alembic.ini"))
+    alembic_cfg.set_main_option("sqlalchemy.url", db_url.replace("+asyncpg", "+psycopg2"))
+
+    # Detecta DB virgem pelo sentinel_table
+    engine = get_engine(account_id, db_url)
+    async with engine.connect() as conn:
+        result = await conn.execute(
+            __import__("sqlalchemy").text(
+                "SELECT 1 FROM information_schema.tables "
+                "WHERE table_name = '{{ sentinel_table }}' LIMIT 1"
+            )
+        )
+        virgin = result.fetchone() is None
+
+    if virgin:
+        from app.models import Base
+
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        await asyncio.to_thread(command.stamp, alembic_cfg, "head")
+    else:
+        await asyncio.to_thread(command.upgrade, alembic_cfg, "head")
+
+    _provisioned.add(account_id)
+
+
+async def async_session_for(db_url: str) -> AsyncGenerator[AsyncSession, None]:
+    """Context manager de sessão p/ workers (sem account_id disponível)."""
+    engine = create_async_engine(
+        db_url,
+        echo=False,
+        json_serializer=_json_dumps,  # CRÍTICO — não remover
+    )
+    SessionLocal = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+    async with SessionLocal() as session:
+        try:
+            yield session
+        finally:
+            await session.close()
+    await engine.dispose()
+
+
+async def get_session(
+    token: str,
+    tenant_id: str,
+) -> AsyncGenerator[AsyncSession, None]:
+    """Dependency FastAPI: resolve spoke_context → provisiona → retorna sessão."""
+    from uuid import UUID
+
+    from app.hub_client import fetch_spoke_context
+
+    ctx = await fetch_spoke_context(token, UUID(tenant_id))
+    await ensure_schema(str(ctx.account_id), ctx.db_url)
+    engine = get_engine(str(ctx.account_id), ctx.db_url)
+    SessionLocal = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+    async with SessionLocal() as session:
+        try:
+            yield session
+        finally:
+            await session.close()

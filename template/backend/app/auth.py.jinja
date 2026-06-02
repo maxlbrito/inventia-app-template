@@ -1,0 +1,59 @@
+"""Autenticação e autorização via Hub JWT (inventia-spoke-sdk).
+
+Todos os endpoints protegidos recebem `principal: SpokePrincipal = Depends(require_read)`.
+"""
+
+from __future__ import annotations
+
+from uuid import UUID
+
+from fastapi import Depends, Header, HTTPException, status
+from fastapi.security import OAuth2PasswordBearer
+from inventia_spoke_sdk import HubJWTValidator, InvalidToken, SpokePrincipal
+
+from app.config import settings
+
+_validator: HubJWTValidator | None = None
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/token", auto_error=False)
+
+
+def _get_validator() -> HubJWTValidator:
+    global _validator
+    if _validator is None:
+        _validator = HubJWTValidator(
+            jwks_url=None,  # HS256 — valida com secret local
+            issuer=settings.JWT_ISSUER,
+            audience=settings.JWT_AUDIENCE,
+        )
+    return _validator
+
+
+async def require_principal(
+    token: str | None = Depends(oauth2_scheme),
+    x_tenant_id: UUID | None = Header(default=None, alias="X-Tenant-Id"),
+) -> SpokePrincipal:
+    """Valida o Hub JWT e retorna o principal autenticado.
+
+    Exige X-Tenant-Id no header e valida contra o claim active_tenant_id.
+    """
+    if not token:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "missing token")
+    try:
+        principal = _get_validator().validate_any(
+            token, secret=settings.JWT_SECRET, tenant_id=x_tenant_id
+        )
+    except InvalidToken as exc:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, str(exc)) from exc
+    return principal
+
+
+def require_read(principal: SpokePrincipal = Depends(require_principal)) -> SpokePrincipal:
+    """Qualquer usuário autenticado com acesso ao tenant."""
+    return principal
+
+
+def require_write(principal: SpokePrincipal = Depends(require_principal)) -> SpokePrincipal:
+    """Exige role owner, admin ou operator."""
+    if principal.role not in {"owner", "admin", "operator"}:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "write role required")
+    return principal

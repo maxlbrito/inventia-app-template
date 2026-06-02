@@ -1,0 +1,54 @@
+"""Cliente do Hub — obtém contexto de spoke (db_url, account, tenant)."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+from functools import lru_cache
+from uuid import UUID
+
+import httpx
+
+from app.config import settings
+
+_CACHE_TTL = 60  # segundos
+
+
+@dataclass
+class SpokeContext:
+    user_id: UUID
+    tenant_id: UUID
+    account_id: UUID
+    db_url: str
+
+
+_cache: dict[str, tuple[float, SpokeContext]] = {}
+
+
+async def fetch_spoke_context(access_token: str, tenant_id: UUID) -> SpokeContext:
+    """Busca o contexto do Spoke para o tenant. Cacheado 60s."""
+    key = f"{access_token[-12:]}:{tenant_id}"
+    import time
+
+    now = time.monotonic()
+    if key in _cache:
+        ts, ctx = _cache[key]
+        if now - ts < _CACHE_TTL:
+            return ctx
+
+    async with httpx.AsyncClient(timeout=10.0) as c:
+        r = await c.get(
+            f"{settings.HUB_API_URL}/spoke/context/{tenant_id}",
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
+        r.raise_for_status()
+        data = r.json()
+
+    ctx = SpokeContext(
+        user_id=UUID(data["user"]["id"]),
+        tenant_id=UUID(data["tenant"]["id"]),
+        account_id=UUID(data["account"]["id"]),
+        db_url=data["account"]["db_url"],
+    )
+    _cache[key] = (now, ctx)
+    return ctx

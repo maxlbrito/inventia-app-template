@@ -1,0 +1,62 @@
+# CLAUDE.md — {{ app_name }}
+
+Mission: {{ app_description }}
+
+---
+
+## Hard rules
+
+1. **MUST NOT** push direto em `main`. Sempre via PR.
+2. **MUST** abrir Issue antes de qualquer PR não-trivial.
+3. **MUST** usar Conventional Commits (`feat(scope): ...`).
+4. **MUST NOT** commitar segredos em claro.
+5. **MUST** validar `X-Tenant-Id` em **todo** endpoint protegido.
+6. **MUST** usar `json_serializer=_json_dumps` nos engines (Hub já tem; crítico p/ JSONB).
+
+---
+
+## Arquitetura (hexagonal pragmática — ADR 0022/0023)
+
+```
+backend/app/
+  domain/          regras puras (sem I/O)
+  application/     ports (Protocol) + use_cases
+  infra/           adapters concretos
+  presentation/    FastAPI: api/ + schemas/
+  models/          SQLAlchemy ORM
+  auth.py          SpokePrincipal — require_read / require_write
+  hub_client.py    fetch_spoke_context(token, tenant_id) → SpokeContext
+  db_pool.py       get_engine, ensure_schema, async_session_for
+  {% if with_workers %}arq_settings.py  WorkerSettings (arq){% endif %}
+  main.py          FastAPI app
+  config.py        pydantic-settings
+```
+
+**Regra de dependência:** `presentation → application → domain`; `infra → application`.
+
+---
+
+## Invariantes do Spoke (obrigatórios)
+
+1. **Todo endpoint protegido** usa `Depends(require_read)` ou `Depends(require_write)`.
+2. **`X-Tenant-Id` header** obrigatório e validado no JWT (`active_tenant_id`).
+3. **DB URL vem do Hub** via `fetch_spoke_context(token, tenant_id)`.
+4. **`alembic_version_{{ app_slug | replace('-', '_') }}`** tabela própria.
+5. **Outbox pattern** para toda saída assíncrona.
+6. **Idempotency key** em endpoints de criação.
+7. **Paginação server-side** (`@paginated`) p/ listas > 100 itens.
+8. **`json_serializer=_json_dumps`** em todos os engines SQLAlchemy.
+
+---
+
+## Run tests
+
+```bash
+cd backend && ruff check . && ruff format --check . && lint-imports && pytest --cov=app --cov-fail-under=50
+```
+
+---
+
+## Fluxo de desenvolvimento
+
+1. Issue → 2. Branch → 3. Implementar → 4. Testar local → 5. Commit → 6. PR

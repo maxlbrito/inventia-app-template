@@ -1,0 +1,45 @@
+# import-linter — trava a regra de dependência hexagonal (ADR 0022/0023).
+# Rodar: cd backend && lint-imports
+
+[importlinter]
+root_package = app
+
+[importlinter:contract:domain-is-pure]
+name = app.domain é puro (sem I/O, sem ORM, sem framework)
+type = forbidden
+source_modules =
+    app.domain
+forbidden_modules =
+    app.application
+    app.infra
+    app.presentation
+    app.db_pool
+
+[importlinter:contract:application-does-not-touch-infra]
+name = app.application não importa infra nem apresentação
+type = forbidden
+source_modules =
+    app.application
+forbidden_modules =
+    app.infra
+    app.presentation
+    app.db_pool
+
+[importlinter:contract:infra-does-not-import-presentation]
+name = app.infra não importa app.presentation
+type = forbidden
+source_modules =
+    app.infra
+forbidden_modules =
+    app.presentation
+
+[importlinter:contract:presentation-is-outermost]
+name = app.presentation não é importada por camadas internas
+type = forbidden
+source_modules =
+    app.domain
+    app.application
+    app.infra
+    app.models
+forbidden_modules =
+    app.presentation
