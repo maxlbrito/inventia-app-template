@@ -49,6 +49,41 @@ backend/app/
 
 ---
 
+## Isolamento multi-tenant (6 níveis)
+
+Cumulativos e ortogonais — ver `central-hub/docs/ecosystem-architecture.md §5`:
+
+0. **Hub** emite JWT (`active_tenant_id`) e resolve `db_url`.
+1. **Account** → banco PostgreSQL dedicado (engine cacheado por `account_id`).
+2. **`tenant_id`** `TEXT NOT NULL` indexado em toda tabela transacional.
+3. **`company_id`** (multi-CNPJ) — `assert_company_allowed` quando aplicável.
+4. **SDK** cross-check de tenant (`enforce_tenant_match` → `TenantMismatch`).
+5. **RLS Postgres** — `SET LOCAL app.tenant_id` + policy; `assert_rls_enforceable()`.
+
+---
+
+## Security defaults
+
+- JWT validado pelo SDK (HS256 hoje, RS256/JWKS em transição). Nunca confiar em `tenant_id` de argumento.
+- Segredos só via env injetada/secret manager; **nunca** commitar (gitleaks é blocker).
+- Criptografia em repouso com **Fernet** para qualquer credencial sensível.
+- Tokens **nunca** em `localStorage`; auditoria append-only com `args_hash` (nunca dado em claro).
+- Container non-root, healthcheck, imagem slim; Trivy + Dependabot no CI.
+
+---
+
+## MCP defaults (se expor servidor MCP)
+
+Segue **ADR 0004** do Hub (`central-hub/docs/mcp.md`):
+
+- **MUST**: `tenant_id` vem do JWT, nunca de argumento da tool.
+- **MUST**: schema Pydantic dedicado `*_mcp.py` — nunca reusar serializer REST.
+- **MUST NOT**: expor `password_hash`, senha de DB, chaves/segredos (teste unitário obrigatório).
+- **MUST**: `page_size ≤ 100`; mutating tools com `dry_run=true` default + `audit_log(source=mcp, args_hash)`.
+- Transport: Streamable HTTP em stage/prod; stdio só em dev.
+
+---
+
 ## Run tests
 
 ```bash
@@ -60,3 +95,24 @@ cd backend && ruff check . && ruff format --check . && lint-imports && pytest --
 ## Fluxo de desenvolvimento
 
 1. Issue → 2. Branch → 3. Implementar → 4. Testar local → 5. Commit → 6. PR
+
+---
+
+## Playbook & Guardrails de entrega (LEIA antes de planejar)
+
+Processo completo em **`docs/PLAYBOOK.md`** (fonte: central-hub). Aplique desde o **requisito**:
+
+- **Ciclo:** Requisitos (RF/CR/RNF) → Plano validado com IA → Publicação (wiki + docs) → Epics/Issues/Iterations → entrega em **dev → stage → prod**.
+- **Epic = entregável de NEGÓCIO full-stack (back + front).** Começa pelo Epic e **entrega sem desvio** (fora do escopo = nova issue/epic). Ex.: "Plano de Contas".
+- **RF nasce com BDD:** critérios de aceite em Gherkin (Given/When/Then) → `pytest-bdd` (API) + Playwright (E2E) em `tests/features/`. Epic só fecha com cenários **verdes**.
+- **Branches (Trunk-Based / GitLab Flow):** `feature/*` curtas → MR (review + CI) → `main` (deploy DEV) → tag (STAGE) → aprovação manual (PROD). `main` sempre entregável; incompleto atrás de **feature flag**.
+- **Sprint = Iteration** (cadência de grupo no GitLab); **Milestone = release**.
+- **Testes (pirâmide):** unit (TDD) + **funcional de API** (testcontainers + RLS) + contrato + **E2E** (Playwright). Gate `functional` **pós-DEV**; DEV → STAGE exige verde. Ver ADR `central-hub/docs/adr/0024-estrategia-de-testes.md`.
+- **DoD:** full-stack funcional + CI verde (cobertura ≥70%, trivy, gitleaks, SAST, migration dry-run) + BDD verde + docs/wiki atualizadas + evidência.
+
+---
+
+## Referência
+
+Arquitetura do ecossistema (Hub + Spokes + MCP + Segurança + Conformidade SOC/ISO):
+`central-hub/docs/ecosystem-architecture.md`. Processo de entrega: `docs/PLAYBOOK.md`.
