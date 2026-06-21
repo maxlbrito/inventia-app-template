@@ -1,7 +1,11 @@
-# CI/CD GitLab — {{ app_name }}  (gerado do template, conforme PLAYBOOK Fase 7)
-# Pré-requisitos: runners (SaaS + self-hosted `eks`), CI/CD variables
-# (CI_REGISTRY_IMAGE, KUBE_CONFIG base64, JWT_SECRET{% if with_frontend %}, NPM_GH_TOKEN{% endif %}),
-# Environments dev/stage/prod (prod = protected + approval).
+# CI/CD GitLab — {{ app_name }}  (gerado do template · PLAYBOOK Fase 7)
+#
+# Autenticação AWS via OIDC (sem chaves estáticas): id_tokens + assume-role-with-web-identity.
+# Pré-requisitos (UI/AWS):
+#   • OIDC provider gitlab.com na conta AWS + trust na role $AWS_DEPLOY_ROLE_ARN (aud=https://gitlab.com)
+#   • CI/CD variables: AWS_ACCOUNT_ID, AWS_REGION, AWS_DEPLOY_ROLE_ARN{% if with_frontend %}, NPM_GH_TOKEN (masked){% endif %}
+#   • Environments dev/stage/prod (prod = protected + approval)
+# Clusters: dev/stage → inventia-nonprod · prod → inventia-prod
 stages: [validate, test, security, build, migrate, deploy, functional, smoke]
 
 variables:
@@ -9,7 +13,20 @@ variables:
 {%- if with_frontend %}
   NODE_IMAGE: node:20-alpine
 {%- endif %}
+  K8S_IMAGE: alpine/k8s:1.29.10
+  ECR: $AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com
 
+# bloco reusável: assume role AWS via OIDC
+.aws_oidc: &aws_oidc |
+  CREDS=$(aws sts assume-role-with-web-identity \
+    --role-arn "$AWS_DEPLOY_ROLE_ARN" --role-session-name "gitlab-${CI_PIPELINE_ID}" \
+    --web-identity-token "$AWS_ID_TOKEN" --duration-seconds 3600 \
+    --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' --output text)
+  export AWS_ACCESS_KEY_ID=$(echo $CREDS | cut -d' ' -f1)
+  export AWS_SECRET_ACCESS_KEY=$(echo $CREDS | cut -d' ' -f2)
+  export AWS_SESSION_TOKEN=$(echo $CREDS | cut -d' ' -f3)
+
+# ───────── validate ─────────
 lint:backend:
   stage: validate
   image: $PY_IMAGE
@@ -21,10 +38,14 @@ lint:backend:
 lint:frontend:
   stage: validate
   image: $NODE_IMAGE
+  before_script:
+    - echo "@inventia:registry=https://npm.pkg.github.com" > frontend/.npmrc
+    - echo "//npm.pkg.github.com/:_authToken=${NPM_GH_TOKEN}" >> frontend/.npmrc
   script:
     - cd frontend && npm ci && npm run lint && npm run typecheck
 {%- endif %}
 
+# ───────── test (cobertura ≥ 70%) ─────────
 test:backend:
   stage: test
   image: $PY_IMAGE
@@ -36,10 +57,14 @@ test:backend:
 test:frontend:
   stage: test
   image: $NODE_IMAGE
+  before_script:
+    - echo "@inventia:registry=https://npm.pkg.github.com" > frontend/.npmrc
+    - echo "//npm.pkg.github.com/:_authToken=${NPM_GH_TOKEN}" >> frontend/.npmrc
   script:
     - cd frontend && npm ci && npm run test -- --coverage
 {%- endif %}
 
+# ───────── security ─────────
 trivy:
   stage: security
   image: aquasec/trivy:latest
@@ -50,53 +75,97 @@ gitleaks:
   image: zricethezav/gitleaks:latest
   script: [gitleaks detect --source . --no-banner]
 
+# ───────── build: imagem(ns) → ECR ─────────
 build:
   stage: build
   image: docker:27
   services: [docker:27-dind]
+  id_tokens:
+    AWS_ID_TOKEN: { aud: https://gitlab.com }
+  parallel:
+    matrix:
+      - REPO: {{ app_slug }}-api
+        CONTEXT: backend
+        DOCKERFILE: backend/Dockerfile.prod
+{%- if with_frontend %}
+      - REPO: {{ app_slug }}-web
+        CONTEXT: frontend
+        DOCKERFILE: frontend/Dockerfile.prod
+{%- endif %}
   rules:
     - if: '$CI_COMMIT_BRANCH == "main" || $CI_COMMIT_TAG'
+  before_script:
+    - apk add --no-cache aws-cli
+    - *aws_oidc
+    - aws ecr get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin "$ECR"
   script:
-    - docker build -t "$CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA" .
-    - docker push "$CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA"
+    - docker build -t "$ECR/$REPO:$CI_COMMIT_SHORT_SHA" -t "$ECR/$REPO:latest" -f "$DOCKERFILE" "$CONTEXT"
+    - docker push "$ECR/$REPO:$CI_COMMIT_SHORT_SHA"
+    - docker push "$ECR/$REPO:latest"
 
+# ───────── migrate (dry-run offline) ─────────
 migrate:dry-run:
   stage: migrate
   image: $PY_IMAGE
   script:
     - cd backend && pip install -q -e .
-    - alembic upgrade head --sql
+    - alembic upgrade head --sql        # sanity; migração real roda no Helm hook
 
+# ───────── deploy (Helm → EKS via OIDC) ─────────
 .deploy:
-  image: alpine/helm:3
-  tags: [eks]
+  image: $K8S_IMAGE
+  id_tokens:
+    AWS_ID_TOKEN: { aud: https://gitlab.com }
   before_script:
-    - echo "$KUBE_CONFIG" | base64 -d > /tmp/kubeconfig && export KUBECONFIG=/tmp/kubeconfig
+    - *aws_oidc
+    - aws eks update-kubeconfig --region "$AWS_REGION" --name "$CLUSTER"
 
 deploy:dev:
   extends: .deploy
   stage: deploy
-  environment: { name: dev }
+  variables: { CLUSTER: inventia-nonprod, NAMESPACE: dev, VALUES: values-dev-aws.yaml }
+  environment: { name: dev, url: https://{{ app_slug }}.dev.inventiaapp.com }
   rules: [{ if: '$CI_COMMIT_BRANCH == "main"' }]
   script:
-    - helm upgrade --install {{ app_slug }} deploy/helm/{{ app_slug }} -n dev --set image.tag="$CI_COMMIT_SHORT_SHA"
+    - helm upgrade --install {{ app_slug }} deploy/helm/{{ app_slug }} -n "$NAMESPACE"
+      -f "deploy/helm/{{ app_slug }}/$VALUES"
+      --set image.registry="$ECR" --set image.backend.tag="$CI_COMMIT_SHORT_SHA"
+{%- if with_frontend %}
+      --set image.frontend.tag="$CI_COMMIT_SHORT_SHA"
+{%- endif %}
+      --wait --timeout 10m
 
 deploy:stage:
   extends: .deploy
   stage: deploy
-  environment: { name: stage }
+  variables: { CLUSTER: inventia-nonprod, NAMESPACE: stage, VALUES: values-stage-aws.yaml }
+  environment: { name: stage, url: https://{{ app_slug }}.stage.inventiaapp.com }
   rules: [{ if: '$CI_COMMIT_TAG =~ /^v?\d+\.\d+\.\d+/' }]
   script:
-    - helm upgrade --install {{ app_slug }} deploy/helm/{{ app_slug }} -n stage --set image.tag="$CI_COMMIT_TAG"
+    - helm upgrade --install {{ app_slug }} deploy/helm/{{ app_slug }} -n "$NAMESPACE"
+      -f "deploy/helm/{{ app_slug }}/$VALUES"
+      --set image.registry="$ECR" --set image.backend.tag="$CI_COMMIT_SHORT_SHA"
+{%- if with_frontend %}
+      --set image.frontend.tag="$CI_COMMIT_SHORT_SHA"
+{%- endif %}
+      --wait --timeout 10m
 
 deploy:prod:
   extends: .deploy
   stage: deploy
-  environment: { name: prod }
-  rules: [{ if: '$CI_COMMIT_TAG =~ /^v?\d+\.\d+\.\d+/', when: manual }]
+  variables: { CLUSTER: inventia-prod, NAMESPACE: prod, VALUES: values-prod.yaml }
+  environment: { name: prod, url: https://{{ app_slug }}.prod.inventiaapp.com }
+  rules: [{ if: '$CI_COMMIT_TAG =~ /^v?\d+\.\d+\.\d+/', when: manual }]   # protected env + approval
   script:
-    - helm upgrade --install {{ app_slug }} deploy/helm/{{ app_slug }} -n prod --set image.tag="$CI_COMMIT_TAG"
+    - helm upgrade --install {{ app_slug }} deploy/helm/{{ app_slug }} -n "$NAMESPACE"
+      -f "deploy/helm/{{ app_slug }}/$VALUES"
+      --set image.registry="$ECR" --set image.backend.tag="$CI_COMMIT_SHORT_SHA"
+{%- if with_frontend %}
+      --set image.frontend.tag="$CI_COMMIT_SHORT_SHA"
+{%- endif %}
+      --wait --timeout 10m
 
+# ───────── functional / BDD (pós-DEV — gate p/ STAGE) ─────────
 functional:
   stage: functional
   image: mcr.microsoft.com/playwright/python:latest
@@ -110,6 +179,7 @@ functional:
     - cd ../frontend && npm ci && npx playwright install --with-deps && npx playwright test
 {%- endif %}
 
+# ───────── smoke (stage) ─────────
 smoke:stage:
   stage: smoke
   image: curlimages/curl:latest
